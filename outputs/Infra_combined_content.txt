@@ -1,0 +1,620 @@
+=== Page 1 ===
+ViH Messenger — Production Infrastructure (What We Built Right)
+Account: 327512370966 · Region: us-east-1 · Environment: Production
+Last updated: July 2026
+Repo: VIH-INFRA (Terraform/Terragrunt + Argo CD GitOps)
+This document records the production infrastructure that is in place and working correctly — how components connect, what was configured deliberately, and what
+application-level fixes were delivered on top of this platform.
+Table of contents
+1. Architecture at a glance
+2. AWS foundation
+3. Kubernetes & GitOps
+4. Secrets & configuration
+5. Application stacks
+6. Authentication & email (Cognito + SES)
+7. Persistent storage (EFS)
+8. CI/CD pipelines
+9. Observability & logging
+10. DNS, TLS & public URLs
+11. Delivered application fixes (on this infra)
+12. Operational runbook (quick reference)
+13. Known gaps & open items
+1. Architecture at a glance
+Internet
+   │
+   ▼
+Route 53 (*.platform.vihresearchlabs.ai)
+   │
+   ▼
+AWS ALB (ACM wildcard TLS) + WAF
+   │
+   ▼
+EKS: vih-messenger-prod-eks  (namespace: vih-messenger)
+   ├── vih-messenger          → app.platform…        (React web)
+   ├── vih-developer-portal   → api.platform…        (Django API / CPaaS)
+   └── vih-enterprise-portal  → enterprise.platform… (PHP UI + Node API)
+           │
+           ├── MySQL RDS (gbcdata)     ← enterprise, legacy messenger data
+           ├── Postgres RDS (vih_nlp)  ← developer-portal only
+           ├── ElastiCache Redis       ← queues, cache, workers
+           ├── EFS (developer media)   ← /media uploads (Django)
+           └── EFS (enterprise upload) ← /app/upload (PHP)
+Design choices done right:
+Choice
+Why it is correct
+Separate RDS per app domain
+Developer Portal (Django) on Postgres; Enterprise (PHP/Node) on MySQL — no forced shared DB
+engine
+CI builds images, Argo deploys
+CodePipeline → ECR only; Helm charts in Git are the CD source of truth
+Secrets in AWS Secrets Manager
+No credentials in Git; External Secrets Operator syncs to K8s every 5 minutes
+EFS for uploads
+Pod restarts and rollouts do not lose user-uploaded files
+Cognito for app email OTP
+Scalable passwordless auth; SES production sending (not Cognito’s 50/day cap)
+Container Insights + Service
+Events
+Request errors (500s, tracebacks) visible in CloudWatch without SSH
+
+=== Page 2 ===
+2. AWS foundation
+2.1 Network ( pre/network )
+Item
+Value
+VPC name
+vih-messenger-prod
+CIDR
+10.0.0.0/16
+AZs
+2 (private + public subnets)
+NAT
+Enabled for private subnet
+egress
+RDS, ElastiCache, and EKS worker nodes run in private subnets. ALB is internet-facing.
+2.2 EKS ( application/eks )
+Item
+Value
+Cluster
+vih-messenger-prod-eks
+Kubernetes
+1.36
+Node group
+AL2023, m5.large , autoscaler tags (min/desired/max configurable)
+Add-ons
+metrics-server , amazon-cloudwatch-observability
+Control plane
+logs
+api, audit, authenticator, controllerManager, scheduler (30-day
+retention)
+Done right: HPA and cluster-autoscaler can scale; Container Insights ships pod logs to CloudWatch without a separate Fluent Bit install (add-on handles it).
+2.3 RDS
+Stack
+Identifier
+Engine
+Database
+Used by
+rds-mysql
+vih-messenger-prod-mysql
+MySQL 8.0
+gbcdata
+Enterprise Portal, messenger
+legacy
+rds-postgres
+vih-messenger-prod-pg
+PostgreSQL 15
+vih_nlp
+Developer Portal (Django)
+Credentials live in Secrets Manager ( vih-messenger-prod-pg-db-credentials , MySQL equivalent). Terragrunt argoc-application-secrets merges
+host/user/password into per-app JSON secrets.
+Done right: Developer Portal Terragrunt explicitly overrides RDS secret ARN to Postgres — enterprise stays on MySQL.
+2.4 ElastiCache Redis ( elasticache-redis )
+Item
+Value
+Cluster
+vih-messenger-prod-redis
+Node
+type
+cache.t3.micro
+Used by Enterprise Node workers (SMS scheduler, webhook retry, KEDA triggers).
+2.5 ECR ( application_dependency/ecr )
+Repository
+Application
+Enterprise PHP + Node
+
+=== Page 3 ===
+vih-enterprise-portal
+images
+vih-developer-portal
+Django API image
+vih-messenger
+React web app
+Repository
+Application
+2.6 Other shared services
+Service
+Purpose
+S3 vih-messenger-prod-app-data-*
+App data bucket (KMS-encrypted)
+WAF vih-messenger-prod
+ALB protection
+KMS
+State + app encryption
+ACM
+Wildcard *.platform.vihresearchlabs.ai
+CloudWatch monitoring
+Alarms → SNS vih-messenger-prod-alerts
+3. Kubernetes & GitOps
+3.1 Argo CD
+Item
+Value
+UI
+https://argocd.platform.vihresearchlabs.ai
+Namespace
+argocd
+Workloads
+vih-messenger namespace
+Applications (from k8s/argocd/applications/ ):
+vih-developer-portal.yaml — merges values.yaml + values-prod.yaml
+vih-enterprise-portal.yaml — merges values.yaml + values-event-driven.yaml
+vih-messenger.yaml
+Done right: Platform components (external-secrets, reloader, keda, cluster-autoscaler) are separate Argo apps — app charts stay focused.
+3.2 AWS Load Balancer Controller ( application/eks-lbc )
+Helm-installed LBC creates ALBs from Ingress resources. All public hostnames terminate TLS with the wildcard ACM cert.
+3.3 External Secrets Operator ( external-secrets-irsa )
+Item
+Value
+IRSA role
+vih-messenger-prod-external-secrets
+Refresh
+Every 5 minutes
+Reloader
+Deployments annotated for auto-restart on secret
+change
+4. Secrets & configuration
+4.1 End-to-end flow
+
+=== Page 4 ===
+Terraform (RDS, Redis, Cognito outputs)
+        ↓
+argoc-application-secrets → AWS Secrets Manager JSON
+        ↓
+ExternalSecret CR → K8s Secret (vih-messenger namespace)
+        ↓
+Pod envFrom / volume mounts
+4.2 Secrets Manager keys
+AWS secret
+K8s secret
+Consumer
+vih-messenger-prod-argoc-developer-portal-env
+vih-developer-portal-env
+Django API pods
+vih-messenger-prod-argoc-enterprise-portal-env
+vih-enterprise-portal-env
+Node, PHP, workers
+vih-messenger-prod-argoc-messenger-env
+vih-messenger-env
+Messenger (optional)
+vih-messenger-prod-developer-portal-firebase-sa
+vih-developer-portal-firebase
+FCM push (file
+mount)
+4.3 What Terragrunt sets correctly (non-secret defaults)
+From infra-live/prod/application_dependency/argoc-application-secrets/terragrunt.hcl :
+Key
+Prod value
+Notes
+CPAAS_API_BASE_URL
+https://api.platform.vihresearchlabs.ai/
+Enterprise → Developer API
+ENTERPRISE_BASE_URL
+https://enterprise.platform.vihresearchlabs.ai
+Webhooks, campaign fetch
+APP_BASE_URL
+https://enterprise.platform.vihresearchlabs.ai/app/
+PHP APP_URL (trailing slash)
+EMAIL_HOST / SMTP_HOST
+email-smtp.us-east-1.amazonaws.com
+us-east-1 SES (not ap-south-1)
+DEFAULT_FROM_EMAIL
+support@vihmessenger.com
+OTP + transactional mail
+DB_ENGINE (developer)
+django.db.backends.postgresql
+Postgres only for NLP
+ALLOWED_HOSTS
+api.platform…,developer-portal…
+Django prod host check
+ENVIRONMENT (developer)
+prod
+Django IS_PROD gate
+preserve_unmanaged_keys
+true
+Manual AWS keys not wiped on
+apply
+Done right: SMTP_USER/SMTP_PASS fall back from EMAIL_HOST_* so both Django and Node read the same SES credentials.
+5. Application stacks
+5.1 Developer Portal (Django / CPaaS API)
+Item
+Value
+Host
+https://api.platform.vihresearchlabs.ai
+Legacy
+host
+https://developer-portal.vihresearchlabs.ai (same
+ALB)
+Image
+…/vih-developer-portal:latest
+Replicas
+2
+
+=== Page 5 ===
+Port
+8000
+DB
+Postgres vih_nlp
+Health
+/developer/countries/ (ALB + AlbHealthCheckMiddleware )
+Migrations
+Init container on deploy
+Item
+Value
+Key API routes:
+Route
+Purpose
+POST /account/email-login/
+Cognito email OTP → app session
+POST /account/send-otp/
+Legacy app signup OTP (Django SES)
+POST /main/cpaas-message/
+Enterprise message ingest
+GET /media/...
+Channel images, uploads (EFS-
+backed)
+Note: Root URL / returns 404 by design — only API paths are mounted.
+5.2 Enterprise Portal (PHP + Node)
+Item
+Value
+Host
+https://enterprise.platform.vihresearchlabs.ai
+Node API
+/api/v1/* (direct Ingress path)
+PHP UI
+/app/*
+DB
+MySQL gbcdata
+Scaling
+HPA + KEDA (event-driven overlay)
+Components in prod overlay ( values-event-driven.yaml ):
+Node API (12+ replicas, HPA to 32)
+PHP Apache (4+ replicas)
+nodeWorker — Redis SMS flush
+webhookWorker — KEDA on sc_retry_jobs
+smsScheduler — KEDA on sc_scheduled_sms
+5.3 Messenger (React web)
+Item
+Value
+Host
+https://app.platform.vihresearchlabs.ai
+Image
+…/vih-messenger:latest
+Replicas
+3
+API backend
+api.platform.vihresearchlabs.ai
+6. Authentication & email (Cognito + SES)
+6.1 Cognito User Pool
+Item
+Value
+
+=== Page 6 ===
+Pool
+vih-messenger-prod-email-auth
+Region
+us-east-1
+Pool ID
+us-east-1_zWnRSqiVN
+App client
+vih-messenger-prod-email-auth-mobile
+Auth
+factors
+PASSWORD , EMAIL_OTP
+Email via
+Amazon SES ( vihmessenger.com identity)
+From
+support@vihmessenger.com
+Item
+Value
+Terragrunt outputs COGNITO_REGION , COGNITO_USER_POOL_ID , COGNITO_APP_CLIENT_ID into developer-portal Secrets Manager JSON.
+6.2 SES
+Item
+Status
+Domain vihmessenger.com
+Verified, DKIM SUCCESS
+Production access
+Enabled
+SMTP IAM user
+vih-prod-ses-smtp
+Sending
+Cognito OTP + Django send_mail + Enterprise PHP mail
+Done right: Cognito and Django both use us-east-1 SES — same region as the user pool (required for reliable OTP delivery).
+6.3 App login flow (first-party mobile)
+Mobile app → Cognito signIn(email, EMAIL_OTP)
+           → SES emails OTP to user
+           → Cognito confirmSignIn → ID token
+           → POST api.platform/account/email-login/
+              { cognito_id_token, mobile, channel_id, fcm_token }
+           → Django verifies JWT (JWKS), creates/updates User, returns app JWT
+7. Persistent storage (EFS)
+7.1 Developer Portal media
+Item
+Value
+EFS
+vih-messenger-prod-developer-media
+Volume handle
+fs-05a275046ad0d0299::fsap-0c7f27f63dc4fc1ac
+Mount path
+/code/vih_nlp/media
+Chart flag
+mediaPersistence.enabled: true in values-
+prod.yaml
+Django
+SERVE_MEDIA=true , explicit /media/ route in prod
+Done right: Channel images and uploads survive pod restarts; browser and app share the same /media/ URLs.
+7.2 Enterprise Portal uploads
+
+=== Page 7 ===
+Item
+Value
+EFS
+vih-messenger-prod-enterprise-upload
+Volume handle
+fs-0b3da06489001b69b::fsap-0b7fd6f592ca39d5e
+Mount path
+/var/www/html/upload
+Public URL
+https://enterprise.platform…/app/upload/<file>
+Done right: Template images and header logos persist on EFS; Apache serves /app/upload from the shared volume.
+8. CI/CD pipelines
+Pipeline
+Repo
+Branch
+ECR
+Deploy
+vih-developer-portal
+ViH-Metaverse/Developer-Portal
+main
+vih-developer-portal
+Argo CD sync /
+rollout
+vih-enterprise-portal
+ViH-Metaverse/Enterprise-Portal
+main
+vih-enterprise-portal
+Argo CD sync /
+rollout
+vih-messenger
+ViH-Metaverse/vih-messenger
+newDesign
+vih-messenger
+Argo CD sync /
+rollout
+Flow:
+1. Merge to target branch → CodeStar connection triggers CodePipeline
+2. CodeBuild → Docker build → push :latest to ECR
+3. Argo CD (or kubectl rollout restart ) pulls new image
+Done right: enable_helm_deploy_stage = false — Helm values live in VIH-INFRA Git, not in the build pipeline.
+Recent successful deploys (July 2026)
+PR / change
+App
+Result
+Developer Portal
+#12
+Subscribed channel message fix
+Pipeline Succeeded, 2/2
+pods
+Developer Portal
+#11
+CPaaS CloudWatch logging
+Deployed
+Enterprise Portal
+#15
+Geo/industry seed + contacts
+Ajax
+Pipeline Succeeded
+Enterprise Portal
+#12
+EFS upload path fix
+Deployed
+VIH-INFRA #1
+Firebase FCM secret mount
+Argo synced
+9. Observability & logging
+9.1 Log groups
+Log group
+Contents
+/aws/containerinsights/vih-messenger-prod-eks/application
+All pod stdout/stderr (JSON)
+/aws/service-events/vih-developer-portal
+Django 500 tracebacks, incident
+snapshots
+
+=== Page 8 ===
+/aws/eks/vih-messenger-prod-eks/cluster
+Control plane
+Log group
+Contents
+9.2 Useful CloudWatch queries
+CPaaS delivery rejections (Developer Portal):
+fields @timestamp, @message
+| filter @message like /delivery_rejected/ or @message like /delivery rejected/
+| sort @timestamp desc
+Email-login 500 errors (Service Events):
+fields @timestamp, @message
+| filter @message like /account\/email-login/ and @message like /IntegrityError/
+| sort @timestamp desc
+Request correlation: Django sets X-Request-ID via observability.middleware.RequestIDMiddleware . Service Events capture full tracebacks with file + line
+(e.g. account/views.py line 247).
+9.3 Application-level logging added
+App
+Change
+Log signal
+Developer Portal
+logger.warning in
+CPaasMessageView
+Rejections (2001, 2004, etc.) in
+CloudWatch
+Enterprise
+Portal
+vih_log_cpaas_error() in PHP
+CPaaS API errors from enterprise send
+path
+10. DNS, TLS & public URLs
+Service
+URL
+Backend
+Messenger web
+https://app.platform.vihresearchlabs.ai
+vih-messenger
+Developer / CPaaS
+API
+https://api.platform.vihresearchlabs.ai
+vih-developer-portal
+Legacy API alias
+https://developer-portal.vihresearchlabs.ai
+same as api
+Enterprise panel
+https://enterprise.platform.vihresearchlabs.ai
+vih-enterprise-portal
+Argo CD
+https://argocd.platform.vihresearchlabs.ai
+argocd
+TLS: ACM wildcard *.platform.vihresearchlabs.ai on all Ingresses.
+11. Delivered application fixes (on this infra)
+These are application changes that depend on the infrastructure above and are verified working in prod.
+11.1 Enterprise template upload 404 → fixed
+Problem: PHP saved uploads to ephemeral pod disk, not EFS. DB had paths; files 404 on Apache.
+Fix (Enterprise Portal PR #12):
+app_upload_dir() → /var/www/html/upload/ (EFS)
+app_upload_public_url() → correct APP_URL + upload/…
+Deployed via CodePipeline + rollout
+11.2 Developer Portal channel images → EFS
+
+=== Page 9 ===
+Problem: Channel Choose_other_image files lost on pod restart; //media/ double-slash 404s in web app.
+Fix:
+EFS mount for MEDIA_ROOT
+upload_to=company_documents/profile_images/ for new uploads
+Messenger web: resolveMediaUrl() + letter-avatar fallback (vih-messenger PRs #6, #7)
+11.3 CPaaS errors visible in CloudWatch
+Problem: Errors like 2001 User not registered on channel only in HTTP response / DB.
+Fix:
+Developer Portal: logger.warning on rejection in CPaasMessageView
+Enterprise Portal: vih_log_cpaas_error() from VihController.php
+11.4 Firebase FCM for mobile push (prod)
+Configured:
+Secret vih-messenger-prod-developer-portal-firebase-sa in Secrets Manager
+ExternalSecret vih-developer-portal-firebase
+Helm firebaseCredentials.enabled: true → mount at /secrets/firebase/service-account.json
+FIREBASE_CREDENTIALS_PATH in developer-portal env
+Note: FCM is for mobile push, not WhatsApp/email OTP.
+11.5 Cognito email OTP (app registration/login)
+Configured and working for existing users (vibhooti, amit, sid, etc.). OTP sent via SES from support@vihmessenger.com .
+11.6 Enterprise geo/industry dropdowns + contacts Ajax
+Fix (Enterprise Portal PR #15):
+docker/geo-industry-seed.sql applied to prod MySQL
+ScUserContacts DataTables explicit LEFT JOIN
+Verified: countries 250, states 5308, cities 152967, industry 31
+11.7 Auth improvements (Developer Portal)
+PR
+Fix
+#10
+Reactivate self-deleted accounts on login; is_banned flag
+#8
+Restore /account/send-otp/ , /account/resend-otp/ , /account/verify-otp/ aliases for shipped
+APKs
+#6
+Restore /account/signup-login/ alias → SdkLoginView
+12. Operational runbook (quick reference)
+12.1 Cluster access
+kubectl config use-context vih-messenger-prod-eks
+kubectl -n vih-messenger get deploy,pods
+12.2 Deploy after pipeline success
+# Developer Portal
+kubectl -n vih-messenger rollout restart deployment/vih-developer-portal
+kubectl -n vih-messenger rollout status deployment/vih-developer-portal --timeout=180s
+# Enterprise Portal
+kubectl -n vih-messenger rollout restart deployment/vih-enterprise-portal
+
+=== Page 10 ===
+12.3 Verify API health
+curl -sS -o /dev/null -w "%{http_code}\n" https://api.platform.vihresearchlabs.ai/metrics
+# 200 = Django up
+curl -sS -o /dev/null -w "%{http_code}\n" https://enterprise.platform.vihresearchlabs.ai/healthz
+# 200 = Node API up
+12.4 Postgres access (from laptop via secret + in-cluster psql)
+# Fetch secret locally (SSO admin), then exec psql in a temp pod — see infra-live prod README.
+SECRET_ID=vih-messenger-prod-pg-db-credentials
+aws secretsmanager get-secret-value --secret-id "$SECRET_ID" --region us-east-1 --query SecretString --output text | jq .
+12.5 Rotate SES SMTP password
+./scripts/rotate-ses-smtp-prod.sh
+# Then update Secrets Manager + ExternalSecret refresh (or re-apply argoc-application-secrets)
+12.6 Upload Firebase SA
+./scripts/upload-firebase-sa-prod.sh /path/to/firebase-sa.json
+13. Known gaps & open items
+Item
+Status
+Notes
+Duplicate mobile on email-login
+Open
+IntegrityError when new Cognito email uses a mobile already on another
+account ( uq_account_user_mobile_user ). Needs code fix in EmailLoginView
+Channel 75 / duplicate mobile
+.last()
+Identified
+CPaaS picks wrong user when same mobile has 2 accounts
+Firebase SA key
+Rotate
+recommended
+Key was exposed in chat during setup
+Old enterprise template images
+Re-upload
+needed
+Files saved before EFS fix are not on disk
+docs/monitoring/K8S_MONITORING.md
+Referenced
+but missing
+Linked from root README
+scripts/apply-argoc-application-
+secrets-prod.sh
+Referenced
+but missing
+Use manual .env + terragrunt apply
+Soumadri Sen registration
+Blocked by
+mobile
+duplicate
+OTP works; POST /account/email-login/ returns 500
+Related documentation
+Path
+Topic
+README.md
+Repo overview, apply
+order
+infra-live/prod/README.md
+Prod naming, pipelines
+
+=== Page 11 ===
+infra-live/domain/README.md
+DNS & ACM strategy
+k8s/argocd/README.md
+Argo CD + LBC setup
+k8s/external-secrets/README.md
+Secret sync
+infra-live/prod/application_dependency/cognito-email-auth/README.md
+Cognito + SES setup
+Developer-Portal/docs/EMAIL_AUTH_BACKEND_CONTRACT.md
+Email OTP API contract
+Path
+Topic
+Internal — ViH Metaverse / ViH Messenger platform team.

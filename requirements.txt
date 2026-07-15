@@ -1,0 +1,64 @@
+# Multimodal Document Intelligence Engine — MVP requirements
+# Core app
+streamlit>=1.36.0
+
+# PDF parsing
+pymupdf>=1.24.0
+
+# OCR
+python-doctr[torch]>=0.9.0
+
+# --------------------------------------------------------------------------
+# Vision-Language model (Qwen2.5-VL) — CUDA-enabled torch build (default).
+#
+# GPU acceleration is confirmed working on the reference dev machine (RTX
+# 2050, 4GB VRAM): debug_gpu_load.py verified torch.cuda.is_available(),
+# a basic CUDA matmul, bitsandbytes import, an actual 4-bit quantized model
+# load (~2GB VRAM), and a real test generation, all succeeded end-to-end.
+# config.py's qwen_device now defaults to "auto" to match.
+#
+# cu128 works with any driver supporting CUDA 12.8+ (check `nvidia-smi` --
+# the "CUDA Version" it reports is the max your driver supports, and newer
+# drivers are backward compatible with older cu1xx wheel builds). PyTorch
+# retires old wheel tags periodically -- if this 404s, check
+# https://download.pytorch.org/whl/ for the current tag (cu121 was already
+# retired once during this project's development).
+#
+# FALLBACK TO CPU-ONLY (smaller download, slower, no GPU/driver dependency):
+# comment out the cu128 line below, uncomment the cpu line, reinstall torch,
+# AND set qwen_device = "cpu" in config.py. Both changes are required
+# together.
+#     --extra-index-url https://download.pytorch.org/whl/cpu
+# --------------------------------------------------------------------------
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch>=2.2.0
+# torchvision is required by transformers' Qwen2VLVideoProcessor (imported
+# as part of loading the Qwen2.5-VL processor, even though this project
+# never processes video) -- without it, AutoProcessor.from_pretrained()
+# fails with "Qwen2VLVideoProcessor requires the Torchvision library".
+# Must be installed from the SAME index as torch above (CPU or CUDA) to get
+# a matching build.
+torchvision>=0.17.0
+
+transformers>=4.49.0
+accelerate>=0.30.0
+# 4-bit quantization so Qwen2.5-VL-3B fits entirely on small (~4GB) GPUs.
+# Optional at runtime: vision/qwen_vl.py catches ImportError/load failures
+# here and falls back to fp16 GPU+CPU splitting, then to CPU-only.
+bitsandbytes>=0.43.0
+qwen-vl-utils>=0.0.8
+
+# Embeddings (BGE-M3)
+FlagEmbedding>=1.2.10
+sentence-transformers>=3.0.0
+
+# Vector store
+faiss-cpu>=1.8.0
+
+# Utilities
+numpy>=1.26.0
+Pillow>=10.3.0
+# Used by benchmark_llm.py to call Ollama's local HTTP API (not used by the
+# main app itself, but cheap/common enough to just include here rather than
+# maintain a second requirements file).
+requests>=2.31.0

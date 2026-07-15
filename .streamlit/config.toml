@@ -1,0 +1,27 @@
+# .streamlit/config.toml
+# ========================
+# fileWatcherType = "none" disables Streamlit's automatic hot-reload file
+# watcher.
+#
+# WHY THIS MATTERS: this project's venv (.venv) lives inside the project
+# folder itself (D:\document_ai\.venv). Streamlit's default file watcher
+# recursively scans the *entire* working directory looking for .py file
+# changes -- which, with torch/transformers/faiss/opencv/onnx etc. installed,
+# means tens of thousands of files under .venv\Lib\site-packages. On Windows
+# in particular, that initial scan can take a very long time and makes
+# `streamlit run app.py` look completely frozen at startup (and can even
+# make Ctrl+C unresponsive until the scan finishes, since it happens in a
+# tight file-system loop).
+#
+# Trade-off: with the watcher off, editing app.py/pipeline.py/etc. while the
+# app is running will NOT auto-reload the browser tab -- you'll need to
+# rerun `streamlit run app.py` manually after code changes. For day-to-day
+# development this is a fine trade for "the app actually starts promptly".
+[server]
+fileWatcherType = "none"
+
+# Skip the one-time "email address" prompt / usage-stats opt-in prompt that
+# Streamlit shows on first run in some environments, which can also look
+# like a hang if the terminal window isn't in focus.
+[browser]
+gatherUsageStats = false

@@ -1,0 +1,14 @@
+[
+  {
+    "image_id": "p1_img0",
+    "page_number": 1,
+    "explanation": "1. Visual type: Diagram\n2. Description: The image is a circular diagram comparing the performance of different AI models across various categories such as \"Natural Language,\" \"Image,\" and \"Math.\" Each category has multiple subcategories, and the performance is represented by bars with different colors corresponding to different models.\n3. Readable text/labels/numbers: \n   - Categories: Natural Language, Image, Math\n   - Subcategories within each category: [Listed under each category]\n   - Models: Qwen2.5-VL-72B, Claude-3.5",
+    "saved_path": "D:\\document_ai\\outputs\\images\\qwen_p1_img0.png"
+  },
+  {
+    "image_id": "p3_img0",
+    "page_number": 3,
+    "explanation": "1. Visual type: Diagram\n\n2. Description: The image is a detailed diagram explaining the architecture of Qwen2.5, a language model decoder. It includes sections for Vision Encoder and Qwen2.5 LM Decoder, with various components such as FFN with SwiGLU, RMSNorm, Conv3D, and Window Attention. The diagram also shows different types of input data like images and videos, along with their respective token counts.\n\n3. Readable text, labels, or numbers:\n   - \"Qwen2.5 LM Decoder\"\n   - \"Vision Encoder\"",
+    "saved_path": "D:\\document_ai\\outputs\\images\\qwen_p3_img0.png"
+  }
+]
